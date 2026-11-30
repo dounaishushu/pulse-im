@@ -25,7 +25,23 @@ import Foundation
         } catch IOSChatHistoryFailure.invalidPage { try check(true, label); return }
         throw Failure.assertion(label)
     }
+    static func resizedViewportTracking() throws {
+        let frames: [Int: CGRect] = [
+            1: CGRect(x: 0, y: -500, width: 200, height: 300),
+            2: CGRect(x: 0, y: -200, width: 200, height: 440),
+            3: CGRect(x: 0, y: 260, width: 200, height: 320),
+            4: CGRect(x: 0, y: 600, width: 200, height: 180),
+        ]
+        try check(IOSLegacyChatViewport.firstVisibleMessage(frames: frames, height: 740) == 2, "viewport tracking selects the partially visible image row before keyboard presentation")
+        try check(IOSLegacyChatViewport.firstVisibleMessage(frames: frames, height: 430) == 2, "keyboard resizing tracks the visible row without choosing an offscreen row")
+        try check(IOSLegacyChatViewport.firstVisibleMessage(frames: frames, height: 0) == nil, "an unlaid-out viewport must not supply a scroll target")
+        try check(IOSLegacyChatViewport.firstVisibleMessage(frames: [1: frames[1]!], height: 430) == nil, "a blank overscrolled viewport must not supply an invisible history anchor")
+        try check(IOSLegacyChatViewport.firstVisibleMessage(frames: [4: frames[4]!], height: 430) == nil, "a row below the keyboard-sized viewport must not be selected")
+        try check(IOSLegacyChatViewport.firstVisibleMessage(frames: [:], height: 430) == nil, "a transient empty preference set must not invent an anchor")
+    }
+
     static func main() throws {
+        try resizedViewportTracking()
         let current = [message(5), message(10), message(15), message(20), message(21), message(25)]
         func reconcile(_ rows: [Message], events: [Message] = [], maximum: Int = 20, cutoff: Int = 0) -> [Message] {
             MessageReconciliation.snapshot(current: current, items: rows, events: events,

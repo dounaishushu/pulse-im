@@ -179,9 +179,11 @@ private struct ChatConversationIdentity: Hashable {
     @State private var legacyAnchorRestoreRequest = 0
     @State private var scrollRequest = 0
     @State private var latestScroll = ChatLatestScrollState()
+    @State private var historyViewport = IOSChatHistoryViewport()
     @State private var latestScrollTask: Task<Void, Never>?
-    @State private var scrollBottomY: CGFloat = 0
-    @State private var scrollViewportHeight: CGFloat = 0
+    @State private var scrollViewport = ChatViewportMetrics()
+    private var scrollBottomY: CGFloat { CGFloat(scrollViewport.bottomY) }
+    private var scrollViewportHeight: CGFloat { CGFloat(scrollViewport.viewportHeight) }
     @State private var goMembershipVersion: Int?
     @State private var goDeltaCursor: IOSChatDeltaCursor?
     @State private var goMemberNames: [Int: String] = [:]
@@ -247,7 +249,7 @@ private struct ChatConversationIdentity: Hashable {
         .onPreferenceChange(IOSChatTouchFramesKey.self) { keyboardProtectedFrames = $0 }
         .pulseOnChange(of: mentionCaret) { _ in updateMentionQuery() }
         .pulseOnChange(of: mentionComposing) { _ in updateMentionQuery() }
-        .pulseOnChange(of: groupComposerFocused) { focused in if focused { chatInputPanel = .none } else { closeMentionPicker() } }
+        .pulseOnChange(of: groupComposerFocused) { focused in composerFocusChanged(focused); if !focused { closeMentionPicker() } }
         .pulseOnChange(of: groupViewerRole) { _ in closeMentionPicker(); mentionDenied = false }
         .pulseOnChange(of: session.user?.internalStaff) { enabled in
             closeMentionPicker(); mentionDenied = false
@@ -282,14 +284,16 @@ private struct ChatConversationIdentity: Hashable {
         .allowsHitTesting(!showingContactInfo && !isGroupNoticePresented && !performingChatAction)
         .accessibilityHidden(showingContactInfo || isGroupNoticePresented)
         .background {
-            if isPrivate { PulsePalette.surface.ignoresSafeArea(.container, edges: [.top, .bottom]) }
-            else { PulsePalette.surface }
-        }
-        .overlay {
-            IOSChatKeyboardBackground()
-                .ignoresSafeArea(.all, edges: [.horizontal, .bottom])
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+            ZStack {
+                if isPrivate { PulsePalette.surface.ignoresSafeArea(.container, edges: [.top, .bottom]) }
+                else { PulsePalette.surface }
+                // Keyboard corner backing must stay behind the input bar, even
+                // while UIKit and SwiftUI are settling different keyboard frames.
+                IOSChatKeyboardBackground()
+                    .ignoresSafeArea(.all, edges: [.horizontal, .bottom])
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
         }
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(true)
@@ -329,7 +333,7 @@ private struct ChatConversationIdentity: Hashable {
             applyPins(snapshot)
         }
         .pulseOnChange(of: visibleMessageID) { value in
-            if historyPagingArmed, let value, messages.prefix(3).contains(where: { $0.id == value }) {
+            if historyPagingArmed, latestScroll.readerPaused, let value, messages.prefix(3).contains(where: { $0.id == value }) {
                 Task { await loadOlderHistory() }
             }
         }
@@ -393,9 +397,9 @@ private struct ChatConversationIdentity: Hashable {
                 if !currentChatSession || nestedProfileChatActive || scenePhase == .background { closeChatInput() }
             }
         }
-        .pulseOnChange(of: appLock.isLocked) { locked in if locked { closeChatMenu(); pendingChatAction = nil; closeChatInput(); cancelPhotoPreview(); cancelPhotoSending() } }
-        .pulseOnChange(of: session.updateRequired) { required in if required { closeChatMenu(); pendingChatAction = nil; closeChatInput(); cancelPhotoPreview(); cancelPhotoSending() } }
-        .pulseOnChange(of: privateComposerFocused) { focused in if focused { chatInputPanel = .none } }
+        .pulseOnChange(of: appLock.isLocked) { locked in if locked { historyViewport.cancel(); closeChatMenu(); pendingChatAction = nil; closeChatInput(); cancelPhotoPreview(); cancelPhotoSending() } }
+        .pulseOnChange(of: session.updateRequired) { required in if required { historyViewport.cancel(); closeChatMenu(); pendingChatAction = nil; closeChatInput(); cancelPhotoPreview(); cancelPhotoSending() } }
+        .pulseOnChange(of: privateComposerFocused) { focused in composerFocusChanged(focused) }
         .pulseOnChange(of: recorder.completedRecording?.id) { id in if id != nil { stageRecordedVoice() } }
         .pulseOnChange(of: selectableMessageIDs) { valid in selectedMessageIDs.formIntersection(valid) }
         .onDisappear {
@@ -670,36 +674,41 @@ private struct ChatConversationIdentity: Hashable {
             GeometryReader { viewport in
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 10) {
-                            olderHistoryControl
-                            ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
-                                VStack(spacing: 15) {
-                                    if let label = privateDateLabel(at: index) {
-                                        Text(label).font(.system(size: 11)).foregroundStyle(.white)
-                                            .padding(.horizontal, 9).padding(.vertical, 3)
-                                            .background(Color.black.opacity(0.17), in: RoundedRectangle(cornerRadius: 5))
-                                            .frame(maxWidth: .infinity)
-                                    }
-                                    selectableMessageRow(message) { privateMessageView(message) }.modifier(MessageJumpHighlight(active: messageNavigation.highlightedMessageID == message.id))
-                                }.id(message.id).modifier(IOSLegacyMessageFrame(messageID: message.id))
+                        VStack(spacing: 0) {
+                            LazyVStack(spacing: 10) {
+                                olderHistoryControl
+                                ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
+                                    VStack(spacing: 15) {
+                                        if let label = privateDateLabel(at: index) {
+                                            Text(label).font(.system(size: 11)).foregroundStyle(.white)
+                                                .padding(.horizontal, 9).padding(.vertical, 3)
+                                                .background(Color.black.opacity(0.17), in: RoundedRectangle(cornerRadius: 5))
+                                                .frame(maxWidth: .infinity)
+                                        }
+                                        selectableMessageRow(message) { privateMessageView(message) }.modifier(MessageJumpHighlight(active: messageNavigation.highlightedMessageID == message.id))
+                                    }.id(message.id).modifier(IOSLegacyMessageFrame(messageID: message.id))
+                                }
+                                pendingTextRows
+                                pendingPhotoRows
                             }
-                            pendingTextRows
-                            pendingPhotoRows
+                            .modifier(IOSChatScrollTargetLayout())
+                            // Keep short histories, including friend greetings, below
+                            // the header. The full touch surface still dismisses input.
+                            .frame(minHeight: max(0, viewport.size.height - 30), alignment: .top)
+                            .padding(.horizontal, 7).padding(.top, 12).padding(.bottom, 18)
+                            latestMessageAnchor
                         }
-                        .modifier(IOSChatScrollTargetLayout())
-                        // Keep short histories, including friend greetings, below
-                        // the header. The full touch surface still dismisses input.
-                        .frame(minHeight: max(0, viewport.size.height - 30), alignment: .top)
-                        .padding(.horizontal, 7).padding(.top, 12).padding(.bottom, 18)
-                        .overlay(alignment: .bottom) { latestMessageAnchor }
                         .background { scrollBottomMarker }
-                        .modifier(IOSChatTouchSurface(protectedFrames: Array(keyboardProtectedFrames.values),
+                        .coordinateSpace(name: "chatHistoryContent")
+                        .modifier(IOSChatTouchSurface(protectedFrames: Array(keyboardProtectedFrames.values), historyViewport: historyViewport,
                             enabled: canDismissChatInput, onDismiss: closeChatInput))
                     }
                     .scrollIndicators(.hidden)
-                    .modifier(IOSChatScrollPosition(visibleMessageID: $visibleMessageID, viewportHeight: scrollViewportHeight,
-                        restoreID: legacyAnchorRestoreID, restoreRequest: legacyAnchorRestoreRequest, proxy: proxy))
-                    .modifier(ChatViewportTracking(bottomY: $scrollBottomY, viewportHeight: $scrollViewportHeight))
+                    .modifier(IOSChatScrollPosition(visibleMessageID: $visibleMessageID, viewportHeight: scrollViewportHeight, historyViewport: historyViewport,
+                        restoreID: legacyAnchorRestoreID, restoreRequest: legacyAnchorRestoreRequest,
+                        allowsHistoryRestore: latestScroll.allowsHistoryRestoration(mayScroll: activeChatSession && photoGallery == nil,
+                            navigationProtected: messageNavigation.holdsPosition), proxy: proxy))
+                    .modifier(ChatViewportTracking(viewport: $scrollViewport))
                     .simultaneousGesture(DragGesture(minimumDistance: 3).onChanged { _ in
                         historyPagingArmed = true
                         pauseLatestScrolling(readerGesture: true)
@@ -709,20 +718,21 @@ private struct ChatConversationIdentity: Hashable {
                     .overlay(alignment: .bottomTrailing) { latestMessagesButton(using: proxy) }
                     .modifier(WindowShakeEffect(shakes: shakePhase))
                     .pulseOnChange(of: scrollRequest) { _ in scrollToLatest(using: proxy) }
-                    .pulseOnChange(of: scrollBottomY) { _ in correctLatestLayout(using: proxy) }
-                    .pulseOnChange(of: scrollViewportHeight) { _ in correctLatestLayout(using: proxy) }
+                    .pulseOnChange(of: scrollViewport) { _ in correctLatestLayout(using: proxy) }
                     .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidChangeFrameNotification)) { _ in restoreKeyboardLayout(using: proxy) }
                     .pulseOnChange(of: jumpRequest) { _ in scrollToNavigationTarget(using: proxy) }
                 }
             }
+            .frame(minHeight: 0, maxHeight: .infinity)
             .background(PulsePalette.surface)
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 replyComposerPreview
                 privateComposer.disabled(!historyAccessVerified)
                 chatInputPanelContent
-            }.background(PulsePalette.surface)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(1)
+            .background(PulsePalette.surface)
         }
     }
 
@@ -883,18 +893,23 @@ private struct ChatConversationIdentity: Hashable {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 12) { olderHistoryControl; ForEach(messages) { message in selectableMessageRow(message) { standardMessageView(message) }.modifier(MessageJumpHighlight(active: messageNavigation.highlightedMessageID == message.id)).id(message.id).modifier(IOSLegacyMessageFrame(messageID: message.id)) }; pendingTextRows; pendingPhotoRows }
-                        .modifier(IOSChatScrollTargetLayout()).padding(16)
-                        .overlay(alignment: .bottom) { latestMessageAnchor }
-                        .background { scrollBottomMarker }
-                        .modifier(IOSChatTouchSurface(protectedFrames: Array(keyboardProtectedFrames.values),
-                            enabled: canDismissChatInput, onDismiss: closeChatInput))
+                    VStack(spacing: 0) {
+                        LazyVStack(spacing: 12) { olderHistoryControl; ForEach(messages) { message in selectableMessageRow(message) { standardMessageView(message) }.modifier(MessageJumpHighlight(active: messageNavigation.highlightedMessageID == message.id)).id(message.id).modifier(IOSLegacyMessageFrame(messageID: message.id)) }; pendingTextRows; pendingPhotoRows }
+                            .modifier(IOSChatScrollTargetLayout()).padding(16)
+                        latestMessageAnchor
+                    }
+                    .background { scrollBottomMarker }
+                    .coordinateSpace(name: "chatHistoryContent")
+                    .modifier(IOSChatTouchSurface(protectedFrames: Array(keyboardProtectedFrames.values), historyViewport: historyViewport,
+                        enabled: canDismissChatInput, onDismiss: closeChatInput))
                 }
                 .scrollIndicators(.hidden)
                 .background(PulsePalette.surface)
-                .modifier(IOSChatScrollPosition(visibleMessageID: $visibleMessageID, viewportHeight: scrollViewportHeight,
-                    restoreID: legacyAnchorRestoreID, restoreRequest: legacyAnchorRestoreRequest, proxy: proxy))
-                .modifier(ChatViewportTracking(bottomY: $scrollBottomY, viewportHeight: $scrollViewportHeight))
+                .modifier(IOSChatScrollPosition(visibleMessageID: $visibleMessageID, viewportHeight: scrollViewportHeight, historyViewport: historyViewport,
+                    restoreID: legacyAnchorRestoreID, restoreRequest: legacyAnchorRestoreRequest,
+                    allowsHistoryRestore: latestScroll.allowsHistoryRestoration(mayScroll: activeChatSession && photoGallery == nil,
+                        navigationProtected: messageNavigation.holdsPosition), proxy: proxy))
+                .modifier(ChatViewportTracking(viewport: $scrollViewport))
                 .simultaneousGesture(DragGesture(minimumDistance: 3).onChanged { _ in
                     historyPagingArmed = true
                     pauseLatestScrolling(readerGesture: true)
@@ -902,13 +917,16 @@ private struct ChatConversationIdentity: Hashable {
                 }.onEnded { _ in endReaderScrolling(using: proxy) })
                 .overlay(alignment: .bottomTrailing) { latestMessagesButton(using: proxy) }
                 .pulseOnChange(of: scrollRequest) { _ in scrollToLatest(using: proxy) }
-                .pulseOnChange(of: scrollBottomY) { _ in correctLatestLayout(using: proxy) }
-                .pulseOnChange(of: scrollViewportHeight) { _ in correctLatestLayout(using: proxy) }
+                .pulseOnChange(of: scrollViewport) { _ in correctLatestLayout(using: proxy) }
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidChangeFrameNotification)) { _ in restoreKeyboardLayout(using: proxy) }
                 .pulseOnChange(of: jumpRequest) { _ in scrollToNavigationTarget(using: proxy) }
             }
+            .frame(minHeight: 0, maxHeight: .infinity)
+            VStack(spacing: 0) { groupMentionPicker; replyComposerPreview; standardComposer; chatInputPanelContent }
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
+                .background(PulsePalette.surface)
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { VStack(spacing: 0) { groupMentionPicker; replyComposerPreview; standardComposer; chatInputPanelContent } }
     }
 
     @ViewBuilder private var replyComposerPreview: some View {
@@ -1816,7 +1834,7 @@ private struct ChatConversationIdentity: Hashable {
         Color.clear.frame(height: 1).id("chat-latest-bottom").allowsHitTesting(false).accessibilityHidden(true)
     }
     private var scrollBottomMarker: some View {
-        GeometryReader { geometry in Color.clear.preference(key: ChatBottomPositionKey.self, value: geometry.frame(in: .named("chatMessages")).maxY) }
+        Color.clear.anchorPreference(key: ChatBottomPositionKey.self, value: .bounds) { $0 }
     }
 
     private func applyPins(_ snapshot: MessagePinsSnapshot) {
@@ -1940,6 +1958,7 @@ private struct ChatConversationIdentity: Hashable {
     }
 
     private func resumeFollowingForUserAction(resumeLatest: Bool = true) {
+        historyViewport.cancelRestoration()
         if resumeLatest {
             latestScrollTask?.cancel(); latestScrollTask = nil; latestScroll.resumeForUserAction()
             scrollRequest += 1
@@ -2036,6 +2055,7 @@ private struct ChatConversationIdentity: Hashable {
     }
 
     private func pauseLiveUpdates(preserveVoicePermission: Bool = false) {
+        historyViewport.cancel()
         pauseLatestScrolling()
         contactCardPicker = nil; pendingContactCardPicker = nil; receivedContactCard = nil
         // The microphone permission alert temporarily inactivates the scene.
@@ -2253,7 +2273,7 @@ private struct ChatConversationIdentity: Hashable {
             if !follow, !latestScroll.followsLatest, !messageNavigation.holdsPosition, messageNavigation.revision == navigationRevision, let anchor, !reconciled.contains(where: { $0.id == anchor }) {
                 let replacement = reconciled.first(where: { $0.id > anchor })?.id ?? reconciled.last?.id
                 visibleMessageID = replacement
-                if #unavailable(iOS 17.0) { legacyAnchorRestoreID = replacement; legacyAnchorRestoreRequest += 1 }
+                legacyAnchorRestoreID = replacement; legacyAnchorRestoreRequest += 1
             }
             if let playing = audioPlayer.playingID, !reconciled.contains(where: { $0.id == playing }) { audioPlayer.stop() }
             if let preview = mediaPreview, !reconciled.contains(where: { $0.id == preview.messageID }) { mediaPreview = nil }
@@ -2297,7 +2317,7 @@ private struct ChatConversationIdentity: Hashable {
             if !follow, !latestScroll.followsLatest, !messageNavigation.holdsPosition, messageNavigation.revision == navigationRevision, let anchor, !reconciled.contains(where: { $0.id == anchor }) {
                 let replacement = reconciled.first(where: { $0.id > anchor })?.id ?? reconciled.last?.id
                 visibleMessageID = replacement
-                if #unavailable(iOS 17.0) { legacyAnchorRestoreID = replacement; legacyAnchorRestoreRequest += 1 }
+                legacyAnchorRestoreID = replacement; legacyAnchorRestoreRequest += 1
             }
             if let playing = audioPlayer.playingID, !reconciled.contains(where: { $0.id == playing }) { audioPlayer.stop() }
             if let preview = mediaPreview, !reconciled.contains(where: { $0.id == preview.messageID }) { mediaPreview = nil }
@@ -2310,6 +2330,9 @@ private struct ChatConversationIdentity: Hashable {
         if historyReady {
             Button {
                 historyPagingArmed = true
+                // A tap on history is a completed reader gesture, not a request
+                // to keep following the newest message during the page load.
+                pauseLatestScrolling(readerGesture: true); latestScroll.endReaderGesture(); historyViewport.setReaderDragging(false)
                 Task { await loadOlderHistory() }
             } label: {
                 HStack(spacing: 6) {
@@ -2319,7 +2342,7 @@ private struct ChatConversationIdentity: Hashable {
                     .frame(maxWidth: .infinity, minHeight: 32)
             }.buttonStyle(.plain).disabled(loadingOlderHistory || !olderHistoryHasMore)
                 .accessibilityIdentifier("chat_history_older")
-                .onAppear { if historyPagingArmed && !olderHistoryFailed { Task { await loadOlderHistory() } } }
+                .onAppear { if historyPagingArmed && latestScroll.readerPaused && !olderHistoryFailed { Task { await loadOlderHistory() } } }
         }
     }
 
@@ -2344,19 +2367,36 @@ private struct ChatConversationIdentity: Hashable {
                 if let version = page.membershipVersion { try client.requireGoMembership(conversation.id, version: version) }
                 if let t, activeChatSession, session.token == token { try? await IOSLocalChatStore.shared.savePage(t, page: page, maximum: maximum, cutoff: cutoff) }
             }
+            // Keep the fetched page, but do not insert it under an active finger
+            // or during deceleration. Dropping only the scroll request is too late.
+            try await historyViewport.waitUntilIdle()
             guard !Task.isCancelled, activeChatSession, session.token == token,
-                  olderHistoryGeneration == current, clearedBeforeMessageID == cutoff else { return }
-            // Capture the current row after HTTP; an in-flight read must not undo a user's scroll.
-            let anchor = visibleMessageID ?? messages.first?.id
+                  olderHistoryGeneration == current, clearedBeforeMessageID == cutoff,
+                  !appLock.isLocked, !session.updateRequired else { return }
+            // Permission or membership may change while the fetched page
+            // waits for a gesture. Recheck after this new suspension point.
+            if let version = page.membershipVersion {
+                guard version == goMembershipVersion else { throw GoV2Error.membershipChanged }
+                try client.requireGoMembership(conversation.id, version: version)
+            }
+            // Native idle also covers a recognizer cancellation for which
+            // SwiftUI did not deliver DragGesture.onEnded.
+            latestScroll.endReaderGesture()
+            let anchor = latestScroll.allowsHistoryRestoration(mayScroll: photoGallery == nil,
+                navigationProtected: messageNavigation.holdsPosition) ? historyViewport.capture() : nil
+            let previousIDs = anchor == nil ? Set<Int>() : Set(messages.map(\.id))
             for message in page.chronological {
                 messageVersions[message.id] = MessageReconciliation.preferred(current: messageVersions[message.id], incoming: message, preferIncomingOnEqual: false)
             }
             messages = MessageReconciliation.merge(snapshot: messages, events: Array(messageVersions.values), conversationID: conversation.id, clearedBefore: cutoff)
             olderHistoryCursor = page.nextMaxID; olderHistoryHasMore = page.hasMore
-            if #unavailable(iOS 17.0), let anchor { legacyAnchorRestoreID = anchor; legacyAnchorRestoreRequest += 1 }
+            if let anchor, page.chronological.contains(where: { $0.id < anchor.messageID && !previousIDs.contains($0.id) }) {
+                historyViewport.preserve(anchor)
+            }
             await reconcileMessages()
         } catch {
             guard !Task.isCancelled, activeChatSession, session.token == token, olderHistoryGeneration == current else { return }
+            if error is CancellationError { return }
             if IOSLocalChatAccessDenied.matches(error) { await discardDeniedLocalHistory(client) }
             olderHistoryFailed = true
         }
@@ -2364,6 +2404,7 @@ private struct ChatConversationIdentity: Hashable {
 
     @MainActor private func discardDeniedLocalHistory(_ client: APIClient) async {
         guard currentChatSession, client.avatarCacheNamespace == APIClient.shared.avatarCacheNamespace else { return }
+        historyViewport.cancel()
         let invalidation = UUID(); loadGeneration = invalidation; loadingHistory = true
         defer { if loadGeneration == invalidation { loadingHistory = false } }
         olderHistoryGeneration = UUID(); loadingOlderHistory = false; cancelReconciliation()
@@ -2563,8 +2604,19 @@ private struct ChatConversationIdentity: Hashable {
             }.id("pending-text-" + item.id)
         }
     }
+    private func composerFocusChanged(_ focused: Bool) {
+        if focused { chatInputPanel = .none }
+        guard latestScroll.resumeForComposerFocus(focused: focused,
+            mayScroll: activeChatSession && photoGallery == nil && !appLock.isLocked && !session.updateRequired) else { return }
+        latestScrollTask?.cancel(); latestScrollTask = nil
+        // Typing is an explicit return to the conversation's newest messages.
+        // A passive keyboard resize or dismissal must not clear a reader pause.
+        resumeFollowingForUserAction(resumeLatest: false)
+        scrollRequest += 1
+    }
     private func restoreKeyboardLayout(using proxy: ScrollViewProxy) {
-        guard historyReady, !messages.isEmpty,
+        guard privateComposerFocused || groupComposerFocused,
+              historyReady, !messages.isEmpty,
               latestScroll.allowsKeyboardCorrection(
                 mayScroll: activeChatSession && photoGallery == nil && !appLock.isLocked && !session.updateRequired,
                 navigationProtected: messageNavigation.holdsPosition) else { return }
@@ -2574,12 +2626,13 @@ private struct ChatConversationIdentity: Hashable {
         guard activeChatSession, photoGallery == nil, !messageNavigation.holdsPosition,
               let request = latestScroll.follow(navigation: messageNavigation.revision) else { return }
         let activity = activityGeneration
+        historyViewport.cancelRestoration()
         latestScrollTask?.cancel()
         latestScrollTask = Task {
             defer { if latestScroll.revision == request { latestScrollTask = nil } }
             // The pending row and its final height need a SwiftUI layout turn.
             await Task.yield()
-            guard !Task.isCancelled, activityGeneration == activity,
+            guard !Task.isCancelled, activityGeneration == activity, scrollViewport.isUsable,
                   latestScroll.accepts(request, navigation: messageNavigation.revision,
                     mayScroll: activeChatSession && photoGallery == nil, navigationProtected: messageNavigation.holdsPosition) else { return }
             withTransaction(Transaction(animation: nil)) { proxy.scrollTo("chat-latest-bottom", anchor: .bottom) }
@@ -2591,17 +2644,18 @@ private struct ChatConversationIdentity: Hashable {
             scrollToLatest(using: proxy)
             return
         }
-        guard latestScroll.needsLayoutCorrection(bottomY: Double(scrollBottomY), viewportHeight: Double(scrollViewportHeight),
+        guard latestScroll.needsLayoutCorrection(viewport: scrollViewport,
             navigation: messageNavigation.revision, mayScroll: activeChatSession && photoGallery == nil,
             navigationProtected: messageNavigation.holdsPosition) else { return }
         scrollToLatest(using: proxy)
     }
     private func pauseLatestScrolling(readerGesture: Bool = false) {
+        historyViewport.cancelRestoration(); historyViewport.setReaderDragging(readerGesture)
         if readerGesture { latestScroll.beginReaderGesture() } else { latestScroll.pause() }
         latestScrollTask?.cancel(); latestScrollTask = nil
     }
     private func endReaderScrolling(using proxy: ScrollViewProxy) {
-        latestScroll.endReaderGesture()
+        latestScroll.endReaderGesture(); historyViewport.setReaderDragging(false)
         correctLatestLayout(using: proxy)
     }
     @ViewBuilder private func latestMessagesButton(using proxy: ScrollViewProxy) -> some View {
@@ -3396,22 +3450,20 @@ private struct MessageJumpHighlight: ViewModifier {
 }
 
 private struct IOSLegacyMessageFramesKey: PreferenceKey {
-    static var defaultValue: [Int: CGRect] = [:]
-    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+    static var defaultValue: [Int: IOSChatMessageFrame] = [:]
+    static func reduce(value: inout [Int: IOSChatMessageFrame], nextValue: () -> [Int: IOSChatMessageFrame]) {
         value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
     }
 }
 
 private struct IOSLegacyMessageFrame: ViewModifier {
     let messageID: Int
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 17.0, *) { content }
-        else {
-            content.background {
-                GeometryReader { geometry in
-                    Color.clear.preference(key: IOSLegacyMessageFramesKey.self,
-                        value: [messageID: geometry.frame(in: .named("chatMessages"))])
-                }
+    func body(content: Content) -> some View {
+        content.background {
+            GeometryReader { geometry in
+                Color.clear.preference(key: IOSLegacyMessageFramesKey.self,
+                    value: [messageID: IOSChatMessageFrame(viewport: geometry.frame(in: .named("chatMessages")),
+                        content: geometry.frame(in: .named("chatHistoryContent")))])
             }
         }
     }
@@ -3474,49 +3526,202 @@ private struct IOSChatScrollTargetLayout: ViewModifier {
     }
 }
 
+
+private struct IOSChatMessageFrame: Equatable {
+    let viewport: CGRect
+    let content: CGRect
+}
+
+/// One probe already used by the blank-tap recognizer also gives access to
+/// the owning scroll view. Never replace SwiftUI's scroll-view delegate.
+@MainActor private final class IOSChatHistoryViewport {
+    private weak var scroll: UIScrollView?
+    private weak var contentProbe: UIView?
+    private var frames: [Int: IOSChatMessageFrame] = [:]
+    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private var idleLink: CADisplayLink?
+    private var pending: ChatHistoryViewportAnchor?
+    private var usedHeightFallback = false
+    private var restoreQueued = false
+
+    func attach(_ scroll: UIScrollView, contentProbe: UIView) {
+        if self.scroll !== scroll || self.contentProbe !== contentProbe {
+            cancel(); self.scroll = scroll; self.contentProbe = contentProbe
+        }
+        queueRestoration()
+    }
+    func detach(_ probe: UIView?) {
+        guard probe === contentProbe else { return }
+        cancel(); scroll = nil; contentProbe = nil; frames = [:]
+    }
+    func recordFrames(_ frames: [Int: IOSChatMessageFrame]) {
+        self.frames = frames; queueRestoration()
+    }
+    func setReaderDragging(_ dragging: Bool) {
+        if dragging { cancelRestoration() }
+        else { checkIdle() }
+    }
+    private var isIdle: Bool {
+        guard let scroll, scroll.window != nil else { return false }
+        // UIKit is authoritative for cancelled gestures; a stale SwiftUI
+        // onChanged flag must not leave a display link waiting forever.
+        return ChatHistoryScrollActivity.isIdle(readerDragging: false,
+            tracking: scroll.isTracking, dragging: scroll.isDragging, decelerating: scroll.isDecelerating)
+    }
+    func waitUntilIdle() async throws {
+        try Task.checkCancellation()
+        guard scroll?.window != nil else { throw CancellationError() }
+        if isIdle { return }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled { continuation.resume(throwing: CancellationError()); return }
+                waiters[id] = continuation
+                if idleLink == nil {
+                    let link = CADisplayLink(target: IdleTarget(owner: self), selector: #selector(IdleTarget.tick(_:)))
+                    idleLink = link; link.add(to: .main, forMode: .common)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancelWaiter(id) }
+        }
+        try Task.checkCancellation()
+    }
+    private func cancelWaiter(_ id: UUID) {
+        waiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
+        if waiters.isEmpty { idleLink?.invalidate(); idleLink = nil }
+    }
+    private func checkIdle() {
+        guard !waiters.isEmpty else { return }
+        guard scroll?.window != nil else { cancel(); return }
+        guard isIdle else { return }
+        idleLink?.invalidate(); idleLink = nil
+        let ready = Array(waiters.values); waiters = [:]
+        for waiter in ready { waiter.resume() }
+    }
+    func capture() -> ChatHistoryViewportAnchor? {
+        guard isIdle, let scroll, let probe = contentProbe,
+              let id = IOSLegacyChatViewport.firstVisibleMessage(frames: frames.mapValues(\.viewport), height: scroll.bounds.height),
+              let frame = frames[id]?.content else { return nil }
+        let contentY = probe.convert(CGPoint(x: 0, y: frame.minY), to: scroll).y
+        return ChatHistoryViewportAnchor(messageID: id, viewportY: Double(contentY - scroll.contentOffset.y),
+            contentY: Double(contentY), contentOffset: Double(scroll.contentOffset.y), contentHeight: Double(probe.bounds.height))
+    }
+    func preserve(_ anchor: ChatHistoryViewportAnchor) {
+        pending = anchor; usedHeightFallback = false; queueRestoration()
+    }
+    func cancelRestoration() { pending = nil; usedHeightFallback = false }
+    func cancel() {
+        cancelRestoration()
+        idleLink?.invalidate(); idleLink = nil
+        let cancelled = Array(waiters.values); waiters = [:]
+        for waiter in cancelled { waiter.resume(throwing: CancellationError()) }
+    }
+    private func queueRestoration() {
+        guard pending != nil, !restoreQueued else { return }
+        restoreQueued = true
+        // Geometry preferences and the UIKit content extent must have committed
+        // before applying an offset. No timer or arbitrary sleep is involved.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.restoreQueued = false; self.restoreAfterLayout()
+        }
+    }
+    private func restoreAfterLayout() {
+        guard let anchor = pending, let scroll, let probe = contentProbe, probe.window === scroll.window else { return }
+        guard isIdle else { cancelRestoration(); return }
+        scroll.layoutIfNeeded()
+        let target: Double
+        var refined = false
+        if let frame = frames[anchor.messageID]?.content {
+            let contentY = Double(probe.convert(CGPoint(x: 0, y: frame.minY), to: scroll).y)
+            // A cached preference from before the prepend is not a new row
+            // measurement. Wait for its content coordinate to actually change.
+            if abs(contentY - anchor.contentY) > 0.5, let offset = anchor.restoredOffset(contentY: contentY) {
+                target = offset; refined = true
+            } else {
+                guard !usedHeightFallback, abs(Double(probe.bounds.height) - anchor.contentHeight) > 0.5,
+                      let offset = anchor.heightAdjustedOffset(contentHeight: Double(probe.bounds.height)) else { return }
+                target = offset
+            }
+        } else {
+            guard !usedHeightFallback, abs(Double(probe.bounds.height) - anchor.contentHeight) > 0.5,
+                  let offset = anchor.heightAdjustedOffset(contentHeight: Double(probe.bounds.height)) else { return }
+            target = offset
+        }
+        let lower = -scroll.adjustedContentInset.top
+        let upper = max(lower, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+        let offset = min(upper, max(lower, CGFloat(target)))
+        if abs(scroll.contentOffset.y - offset) > 0.5 {
+            UIView.performWithoutAnimation { scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: offset), animated: false) }
+        }
+        if refined { cancelRestoration() } else { usedHeightFallback = true }
+    }
+    @MainActor private final class IdleTarget: NSObject {
+        weak var owner: IOSChatHistoryViewport?
+        init(owner: IOSChatHistoryViewport) { self.owner = owner }
+        @objc func tick(_ link: CADisplayLink) {
+            guard let owner else { link.invalidate(); return }
+            owner.checkIdle()
+        }
+    }
+}
+
 private struct IOSChatScrollPosition: ViewModifier {
     @Binding var visibleMessageID: Int?
     let viewportHeight: CGFloat
+    let historyViewport: IOSChatHistoryViewport
     let restoreID: Int?
     let restoreRequest: Int
+    let allowsHistoryRestore: Bool
     let proxy: ScrollViewProxy
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 17.0, *) {
-            // An explicit top anchor competes with bottom scroll requests when
-            // the keyboard resizes the viewport. Use minimal native adjustment.
-            content.scrollPosition(id: $visibleMessageID)
-        } else {
-            content.onPreferenceChange(IOSLegacyMessageFramesKey.self) { frames in
-                if let id = IOSLegacyChatViewport.firstVisibleMessage(frames: frames, height: viewportHeight), id != visibleMessageID {
-                    visibleMessageID = id
-                }
-            }.onChange(of: restoreRequest) { _ in
-                // Only an explicit restore request scrolls. Merely tracking the
-                // visible row must never snap a person back while they drag.
-                if let restoreID { proxy.scrollTo(restoreID, anchor: .top) }
+    func body(content: Content) -> some View {
+        // scrollPosition(id:) also retains its bound row during keyboard and
+        // media resizing. Do not run that controller beside scrollTo(.bottom).
+        content.onPreferenceChange(IOSLegacyMessageFramesKey.self) { frames in
+            historyViewport.recordFrames(frames)
+            if let id = IOSLegacyChatViewport.firstVisibleMessage(frames: frames.mapValues(\.viewport), height: viewportHeight), id != visibleMessageID {
+                visibleMessageID = id
             }
+        }.onChange(of: restoreRequest) { _ in
+            // A page loaded before composer focus must not override the newer
+            // request to show the latest messages when its layout arrives.
+            // Only a removed anchor uses this replacement-row fallback.
+            // Older-page insertion restores the pixel offset through UIKit.
+            historyViewport.cancelRestoration()
+            if allowsHistoryRestore, let restoreID { proxy.scrollTo(restoreID, anchor: .top) }
         }
     }
 }
 
 private struct ChatBottomPositionKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+    static var defaultValue: Anchor<CGRect>?
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) { value = nextValue() ?? value }
 }
 
 private struct ChatViewportHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+    // Publish height with the content bounds from the same layout pass.
+    static var defaultValue: ChatViewportMetrics?
+    static func reduce(value: inout ChatViewportMetrics?, nextValue: () -> ChatViewportMetrics?) { value = nextValue() ?? value }
 }
 
 private struct ChatViewportTracking: ViewModifier {
-    @Binding var bottomY: CGFloat
-    @Binding var viewportHeight: CGFloat
+    @Binding var viewport: ChatViewportMetrics
     func body(content: Content) -> some View {
         content.coordinateSpace(name: "chatMessages")
-            .background { GeometryReader { geometry in Color.clear.preference(key: ChatViewportHeightKey.self, value: geometry.size.height) } }
-            .onPreferenceChange(ChatBottomPositionKey.self) { bottomY = $0 }
-            .onPreferenceChange(ChatViewportHeightKey.self) { viewportHeight = $0 }
+            .overlayPreferenceValue(ChatBottomPositionKey.self) { anchor in
+                GeometryReader { geometry in
+                    if let anchor {
+                        let bounds = geometry[anchor]
+                        Color.clear.preference(key: ChatViewportHeightKey.self,
+                            value: ChatViewportMetrics(bottomY: Double(bounds.maxY), contentHeight: Double(bounds.height),
+                                viewportHeight: Double(geometry.size.height)))
+                    }
+                }.allowsHitTesting(false).accessibilityHidden(true)
+            }
+            .onPreferenceChange(ChatViewportHeightKey.self) { value in
+                if let value, value.isUsable, value != viewport { viewport = value }
+            }
     }
 }
 
@@ -3709,11 +3914,12 @@ private struct IOSChatTouchExclusion: ViewModifier {
 
 private struct IOSChatTouchSurface: ViewModifier {
     let protectedFrames: [CGRect]
+    let historyViewport: IOSChatHistoryViewport
     let enabled: Bool
     let onDismiss: () -> Void
     func body(content: Content) -> some View {
         content.coordinateSpace(name: "chatTouchContent")
-            .background { IOSChatBlankTapSurface(protectedFrames: protectedFrames, enabled: enabled, onDismiss: onDismiss) }
+            .background { IOSChatBlankTapSurface(protectedFrames: protectedFrames, historyViewport: historyViewport, enabled: enabled, onDismiss: onDismiss) }
     }
 }
 
@@ -3721,6 +3927,7 @@ private struct IOSChatTouchSurface: ViewModifier {
 /// controls, and message/avatar rectangles are rejected before recognition.
 @MainActor private struct IOSChatBlankTapSurface: UIViewRepresentable {
     let protectedFrames: [CGRect]
+    let historyViewport: IOSChatHistoryViewport
     let enabled: Bool
     let onDismiss: () -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -3756,8 +3963,12 @@ private struct IOSChatTouchSurface: ViewModifier {
             guard let target = ancestor as? UIScrollView else { return }
             if scroll !== target { detach(); scroll = target; target.addGestureRecognizer(tap) }
             probe = view
+            parent.historyViewport.attach(target, contentProbe: view)
         }
-        func detach() { scroll?.removeGestureRecognizer(tap); scroll = nil; probe = nil }
+        func detach() {
+            parent.historyViewport.detach(probe)
+            scroll?.removeGestureRecognizer(tap); scroll = nil; probe = nil
+        }
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard let probe, let scroll, scroll.window != nil, probe.window === scroll.window,
                   IOSChatBlankTapPolicy.allows(touch.location(in: probe), protectedFrames: parent.protectedFrames, enabled: parent.enabled) else { return false }

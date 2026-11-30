@@ -324,15 +324,31 @@ struct ConversationListView: View {
                 guard openedConversation == nil, conversation.id > 0, session.isSignedIn, !session.updateRequired else { return }
                 searchFocused = false; openedConversation = conversation
             } label: { ConversationRow(conversation: conversation, isSelected: false, editing: false, action: {}) }
-                .buttonStyle(.plain).disabled(openedConversation != nil)
+                // Keep the list's colors while presenting. The action guard
+                // also rejects repeated taps and accessibility activations.
+                .buttonStyle(.plain).allowsHitTesting(openedConversation == nil)
         }
     }
 
     private var editActionBar: some View {
-        HStack(spacing: 0) {
-            Button { Task { await markSelectedRead() } } label: { VStack(spacing: 4) { Image(systemName: "checkmark.circle"); Text("设为已读") } }.disabled(selectedIDs.isEmpty || working)
-            if session.user?.internalStaff == true { Button(role: .destructive) { Task { await deleteSelected() } } label: { VStack(spacing: 4) { Image(systemName: "trash"); Text("删除") } }.disabled(selectedIDs.isEmpty || working) }
-        }.font(.system(size: 13, weight: .medium)).foregroundStyle(selectedIDs.isEmpty ? PulsePalette.muted : PulsePalette.accent).frame(maxWidth: .infinity).padding(.vertical, 10).background(PulsePalette.surface.shadow(.drop(color: .black.opacity(0.1), radius: 8, y: -2)))
+        HStack(spacing: 24) {
+            Button { Task { await markSelectedRead() } } label: {
+                VStack(spacing: 6) { Image(systemName: "checkmark.circle"); Text("设为已读") }
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .contentShape(Rectangle())
+            }.disabled(selectedIDs.isEmpty || working)
+            if session.user?.internalStaff == true {
+                Button(role: .destructive) { Task { await deleteSelected() } } label: {
+                    VStack(spacing: 6) { Image(systemName: "trash"); Text("删除") }
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .contentShape(Rectangle())
+                }.disabled(selectedIDs.isEmpty || working)
+            }
+        }
+        .font(.system(size: 13, weight: .medium))
+        .foregroundStyle(selectedIDs.isEmpty ? PulsePalette.muted : PulsePalette.accent)
+        .padding(.horizontal, 20).frame(maxWidth: .infinity).padding(.vertical, 8)
+        .background(PulsePalette.surface.shadow(.drop(color: .black.opacity(0.1), radius: 8, y: -2)))
     }
 
     private func closeMenu() { withAnimation(.easeOut(duration: 0.18)) { showingMenu = false } }
@@ -427,7 +443,11 @@ private struct ReferenceConversationAvatar: View {
             LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom)
             Text(String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1))).font(.system(size: 26, weight: .regular)).foregroundStyle(.white)
             if let raw = conversation.avatarURL, let url = APIClient.shared.mediaURL(raw) { StableAvatarImage(url: url) }
-        }.frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous)).accessibilityHidden(true)
+        }.frame(width: 56, height: 56).clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            // Apply pressed-state opacity to the complete avatar so its colored
+            // placeholder cannot show through the photo during a button press.
+            .compositingGroup()
+            .accessibilityHidden(true)
     }
 }
 
