@@ -473,8 +473,13 @@ internal class GoV2Api(private val base:String, private val token:()->String?,pr
                 .put("device_id",p.getString("device_id")).put("device_name",p.optString("device_name")).put("platform","android").put("second_factor",p.optString("two_step_code")))
             "/auth/me"->user(get("/me/profile")).also{cachedViewer=(requestSession.get()?:sessionVersion()) to it.getInt("id")}
             "/auth/profile"->{
-                val current=get("/me/profile");val patch=JSONObject().put("expected_version",current.getString("version"))
-                listOf("nickname" to "nickname","username" to "account","birthday" to "birthday","gender" to "gender","signature" to "bio").forEach{(old,next)->if(p.has(old))patch.put(next,p.get(old))}
+                val current=get("/me/profile");val patch=JSONObject().put("expected_version",ProfileFieldPolicy.version(current.getString("version")))
+                listOf("nickname" to "nickname","username" to "account","birthday" to "birthday","gender" to "gender","signature" to "bio").forEach{(old,next)->
+                    if(p.has(old)){
+                        val value=p.get(old) as? String?:throw ClientApiException(400,"invalid_request","资料字段格式无效")
+                        ProfileFieldPolicy.changed(next,value,current.optString(next,if(next=="gender")"unspecified" else ""))?.let{patch.put(next,it)}
+                    }
+                }
                 if(patch.length()>1)http("/me/profile","PATCH",patch)
                 val avatar=Regex("^pulse-media:([0-9a-f-]{36})$").matchEntire(p.optString("avatar_url"))?.groupValues?.get(1)
                 if(avatar!=null){val latest=get("/me/profile");put("/me/avatar",JSONObject().put("media_id",avatar).put("expected_version",latest.getString("version")))}

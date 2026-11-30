@@ -331,6 +331,37 @@
       const d=new Date(value);if(!Number.isFinite(d.getTime()))throw fail('invalid_response');
       const p=n=>String(n).padStart(2,'0');return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
     }
+    function profileGender(value) {
+      switch(value.trim().toLowerCase()) {
+        case 'male':case '男':return 'male';
+        case 'female':case '女':return 'female';
+        case '':case 'unspecified':case '保密':return 'unspecified';
+        default:throw fail('invalid_request');
+      }
+    }
+    function profilePatch(current,requested) {
+      const version=current.version;
+      if(typeof version!=='string'||!/^[1-9]\d*$/.test(version)||BigInt(version)>9223372036854775807n)throw fail('invalid_response');
+      const patch={expected_version:version};
+      for(const [from,to] of [['nickname','nickname'],['username','account'],['birthday','birthday'],['gender','gender'],['signature','bio']]) {
+        if(requested[from]===undefined)continue;
+        let value=requested[from];
+        if(typeof value!=='string')throw fail('invalid_request');
+        if(to==='account')value=value.trim().toLowerCase();
+        if(to==='gender')value=profileGender(value);
+        const previous=current[to]??(to==='gender'?'unspecified':'');
+        if(to==='account'?value===String(previous).toLowerCase():value===previous)continue;
+        if((to==='nickname'&&([...value].length<2||[...value].length>32||!value.trim()||value.includes('\0')))
+          ||(to==='bio'&&([...value].length>70||value.includes('\0')))
+          ||(to==='account'&&!/^[a-z0-9_]{2,32}$/.test(value)))throw fail('invalid_request');
+        patch[to]=value;
+      }
+      if(requested.inactivity_days!==undefined) {
+        if(![0,30,90,180,365].includes(requested.inactivity_days))throw fail('invalid_request');
+        if(requested.inactivity_days!==current.inactivity_days)patch.inactivity_days=requested.inactivity_days;
+      }
+      return patch;
+    }
     function user(row) {
       const id=local('user',row.id), account=String(row.account||'');
       return {...row,id,user_id:id,username:account,nickname:row.nickname||account,
@@ -469,9 +500,7 @@
       }
       case '/auth/me':return user(await profile('/me/profile'));
       case '/auth/profile':{
-        const current=await profile('/me/profile'),patch={expected_version:current.version};
-        for(const [from,to] of [['nickname','nickname'],['username','account'],['birthday','birthday'],['gender','gender'],['signature','bio'],['inactivity_days','inactivity_days']])
-          if(b[from]!==undefined)patch[to]=b[from];
+        const current=await profile('/me/profile'),patch=profilePatch(current,b);
         let updated=current;
         if(Object.keys(patch).length>1)updated=await put('/me/profile','PATCH',patch);
         const id=/^pulse-media:([0-9a-f-]{36})$/.exec(b.avatar_url||'')?.[1];

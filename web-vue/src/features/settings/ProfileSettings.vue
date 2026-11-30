@@ -32,9 +32,9 @@ const { chat, busy, profile, saveProfile, avatar } = useSettingsContext();
     ><label
       >性别<select v-model="profile.gender">
         <option value="">未设置</option>
-        <option>男</option>
-        <option>女</option>
-        <option>保密</option>
+        <option value="male">男</option>
+        <option value="female">女</option>
+        <option value="unspecified">保密</option>
       </select></label
     ><label>个性签名<input v-model="profile.signature" maxlength="70" /></label
     ><button class="primary" :disabled="busy">保存资料</button>
