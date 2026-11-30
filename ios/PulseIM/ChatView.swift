@@ -734,7 +734,9 @@ private struct ChatConversationIdentity: Hashable {
                         Text(peerName).font(.system(size: 17, weight: .semibold)).lineLimit(1)
                         if isMuted { Image(systemName: "bell.slash.fill").font(.system(size: 10)).foregroundStyle(PulsePalette.muted) }
                     }
-                    Text(peerOnlineStatusText).font(.system(size: 11)).foregroundStyle(PulsePalette.muted).lineLimit(1)
+                    if !peerOnlineStatusText.isEmpty {
+                        Text(peerOnlineStatusText).font(.system(size: 11)).foregroundStyle(PulsePalette.muted).lineLimit(1)
+                    }
                 }
                 .padding(.horizontal, 82).frame(maxWidth: .infinity, minHeight: 46)
             }
@@ -3036,8 +3038,7 @@ private struct ChatConversationIdentity: Hashable {
         if let lastSeenAt = peerLastSeenAt, let formatted = formatLastSeen(lastSeenAt) {
             return "\(formatted) 在线"
         }
-        if peerOnline == false { return "最近在线时间未知" }
-        return "状态未知"
+        return ""
     }
 
     private var groupMemberText: String {

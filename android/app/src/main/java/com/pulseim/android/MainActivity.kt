@@ -3149,7 +3149,7 @@ class MainActivity : Activity(), ViewModelStoreOwner {
             isPrivate && conversation?.optBoolean("temporary",false)==true -> "临时聊天"
             isPrivate && conversation?.optBoolean("peer_online", false) == true -> "在线"
             isPrivate && conversation?.optString("peer_last_seen_at").orEmpty().let { it.isNotBlank() && it != "null" } -> "最近在线 ${conversation?.optString("peer_last_seen_at")?.replace('T', ' ')?.take(16)}"
-            isPrivate -> "最近在线时间不可见"
+            isPrivate -> ""
             isGroup -> if (conversation?.has("member_count") == true) "${conversation.optInt("member_count")} 位成员" else "成员数量加载中"
             activeConversationType == "channel" && showGroupMemberCount -> "${conversation?.optInt("member_count") ?: 0} 位关注者"
             activeConversationType == "favorites" -> "仅自己可见"
@@ -3160,10 +3160,10 @@ class MainActivity : Activity(), ViewModelStoreOwner {
             layoutParams = LinearLayout.LayoutParams(-1, dp(84))
             addView(column(0).apply {
                 gravity = Gravity.CENTER
-                addView(text(title, 19f, Color.BLACK).apply { tag = "chat-title"; setTag(R.id.appearance_user_content, true); setPadding(0, 0, 0, dp(4)); typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+                addView(text(title, 19f, Color.BLACK).apply { tag = "chat-title"; setTag(R.id.appearance_user_content, true); setPadding(0, 0, 0, if (subtitle.isEmpty()) 0 else dp(4)); typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
                     ContactNameLabels.bind(this, conversation?.optInt("peer_user_id") ?: 0, title, ::contactDisplayName)
                 })
-                addView(text(subtitle, 13f, 0xFF999999.toInt()).apply { tag = "chat-subtitle"; setPadding(0, 0, 0, 0); gravity = Gravity.CENTER; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                addView(text(subtitle, 13f, 0xFF999999.toInt()).apply { tag = "chat-subtitle"; visibility = if (subtitle.isEmpty()) View.GONE else View.VISIBLE; setPadding(0, 0, 0, 0); gravity = Gravity.CENTER; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
             }, FrameLayout.LayoutParams(-1, -1).apply { leftMargin = dp(58); rightMargin = dp(58) })
             addView(directChatButton("back", "返回") { returnFromChat() }, FrameLayout.LayoutParams(dp(52), dp(64), Gravity.START or Gravity.CENTER_VERTICAL))
             addView(directChatButton("more", "打开会话菜单") { showDirectChatMenu(this, conversation) }.apply { id = R.id.channel_details }, FrameLayout.LayoutParams(dp(52), dp(64), Gravity.END or Gravity.CENTER_VERTICAL))
@@ -3655,12 +3655,17 @@ class MainActivity : Activity(), ViewModelStoreOwner {
                 } else if (isPrivate) {
                     directConversationModel = value; directPeerName = value.optString("name", title)
                     directPeerAvatar = jsonText(value, "avatar_url")
-                    top.findViewWithTag<TextView>("chat-subtitle")?.text = when {
+                    val peerSubtitle = when {
                         value.optBoolean("temporary") -> "临时聊天"
                         value.optBoolean("peer_online") -> "在线"
                         value.optString("peer_last_seen_at").let { it.isNotBlank() && it != "null" } -> "最近在线 ${value.optString("peer_last_seen_at").replace('T', ' ').take(16)}"
-                        else -> "最近在线时间不可见"
+                        else -> ""
                     }
+                    top.findViewWithTag<TextView>("chat-subtitle")?.apply {
+                        text = peerSubtitle
+                        visibility = if (peerSubtitle.isEmpty()) View.GONE else View.VISIBLE
+                    }
+                    top.findViewWithTag<TextView>("chat-title")?.setPadding(0, 0, 0, if (peerSubtitle.isEmpty()) 0 else dp(4))
                 }
                 applyChatSendPermission(ChatSendPermission.from(value, activeConversationType))
                 rememberPage(); refreshMessagePins()
